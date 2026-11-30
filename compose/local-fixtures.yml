@@ -1,0 +1,19 @@
+services:
+  localstack:
+    image: localstack/localstack:4.9.2
+    environment:
+      SERVICES: s3
+      AWS_DEFAULT_REGION: eu-west-2
+    ports:
+      - "127.0.0.1:14566:4566"
+
+  mongodb:
+    image: mongo:7.0
+    ports:
+      - "127.0.0.1:37017:27017"
+    volumes:
+      - mel-local-mongo:/data/db
+      - ../:/workspace:ro
+
+volumes:
+  mel-local-mongo:
