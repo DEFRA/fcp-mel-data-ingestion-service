@@ -2,13 +2,20 @@
 
 const { TextDecoder } = require("node:util");
 
-function parseCsv(buffer) {
-  const fail = code => {
-    const error = new Error(code);
-    error.pilotCode = code;
-    throw error;
-  };
+const MAX_DATA_ROWS = 100_000;
+const MAX_RECORD_BYTES = 1_000_000;
+const MIN_COLUMNS = 2;
+const HEADER_ROWS = 1;
+const NEXT_CHARACTER = 1;
+const SKIP_CHARACTER = 2;
 
+function fail(code) {
+  const error = new Error(code);
+  error.pilotCode = code;
+  throw error;
+}
+
+function decodeInput(buffer) {
   let text;
 
   try {
@@ -17,124 +24,206 @@ function parseCsv(buffer) {
     fail("CSV_NOT_UTF8");
   }
 
-  text = text.replace(/^\uFEFF/, "");
-
-  if (text.includes("\0")) fail("CSV_CONTAINS_NUL");
-
-  const records = [];
-  let row = [];
-  let field = "";
-  let quoted = false;
-  let afterQuote = false;
-  let touched = false;
-  let blankLines = 0;
-
-  function endField() {
-    row.push(field);
-    field = "";
-    afterQuote = false;
+  if (text.includes("\0")) {
+    fail("CSV_CONTAINS_NUL");
   }
 
-  function endRow() {
-    if (!touched && row.length === 0 && field === "") {
-      blankLines++;
+  return text.replace(/^\uFEFF/, "");
+}
+
+class CsvReader {
+  constructor() {
+    this.records = [];
+    this.blankLines = 0;
+    this.resetRow();
+  }
+
+  resetRow() {
+    this.row = [];
+    this.field = "";
+    this.quoted = false;
+    this.afterQuote = false;
+    this.touched = false;
+  }
+
+  endField() {
+    this.row.push(this.field);
+    this.field = "";
+    this.afterQuote = false;
+  }
+
+  isEmptyLine() {
+    return !this.touched &&
+      this.row.length === 0 &&
+      this.field === "";
+  }
+
+  endRow() {
+    if (this.isEmptyLine()) {
+      this.blankLines++;
     } else {
-      endField();
-      records.push(row);
-
-      if (records.length > 100001) {
-        fail("CSV_TOO_MANY_ROWS");
-      }
+      this.storeRow();
     }
 
-    row = [];
-    field = "";
-    afterQuote = false;
-    touched = false;
+    this.resetRow();
   }
 
-  for (let i = 0; i < text.length; i++) {
-    const ch = text[i];
+  storeRow() {
+    this.endField();
+    this.records.push(this.row);
 
-    if (quoted) {
-      if (ch === '"') {
-        if (text[i + 1] === '"') {
-          field += '"';
-          i++;
-        } else {
-          quoted = false;
-          afterQuote = true;
-        }
-      } else {
-        field += ch;
-      }
-      continue;
+    if (this.records.length > MAX_DATA_ROWS + HEADER_ROWS) {
+      fail("CSV_TOO_MANY_ROWS");
     }
-
-    if (ch === "\r" || ch === "\n") {
-      endRow();
-      if (ch === "\r" && text[i + 1] === "\n") i++;
-      continue;
-    }
-
-    if (ch === ",") {
-      touched = true;
-      endField();
-      continue;
-    }
-
-    if (afterQuote) fail("CSV_CHARACTERS_AFTER_QUOTE");
-
-    if (ch === '"') {
-      if (field !== "") fail("CSV_UNEXPECTED_QUOTE");
-      quoted = true;
-      touched = true;
-      continue;
-    }
-
-    field += ch;
-    touched = true;
   }
 
-  if (quoted) fail("CSV_UNCLOSED_QUOTE");
+  readQuoted(character, nextCharacter) {
+    if (character !== '"') {
+      this.field += character;
+      return NEXT_CHARACTER;
+    }
 
-  if (touched || row.length > 0 || field !== "") {
-    endRow();
+    if (nextCharacter === '"') {
+      this.field += '"';
+      return SKIP_CHARACTER;
+    }
+
+    this.quoted = false;
+    this.afterQuote = true;
+    return NEXT_CHARACTER;
   }
 
-  if (records.length < 2) fail("CSV_HAS_NO_DATA_ROWS");
+  startQuotedField() {
+    if (this.field !== "") {
+      fail("CSV_UNEXPECTED_QUOTE");
+    }
 
-  const headers = records.shift();
+    this.quoted = true;
+    this.touched = true;
+  }
 
-  // More than one column is expected for this MEL pilot.
-  if (headers.length < 2) fail("CSV_SEPARATOR_OR_HEADER_UNEXPECTED");
+  readFieldCharacter(character) {
+    if (this.afterQuote) {
+      fail("CSV_CHARACTERS_AFTER_QUOTE");
+    }
 
-  if (
-    headers.some(name =>
-      name.trim() === "" ||
-      name.includes(".") ||
-      name.startsWith("$")
-    )
-  ) {
+    if (character === '"') {
+      this.startQuotedField();
+    } else {
+      this.field += character;
+      this.touched = true;
+    }
+
+    return NEXT_CHARACTER;
+  }
+
+  readUnquoted(character, nextCharacter) {
+    switch (character) {
+      case "\r":
+        this.endRow();
+        return nextCharacter === "\n"
+          ? SKIP_CHARACTER
+          : NEXT_CHARACTER;
+
+      case "\n":
+        this.endRow();
+        return NEXT_CHARACTER;
+
+      case ",":
+        this.touched = true;
+        this.endField();
+        return NEXT_CHARACTER;
+
+      default:
+        return this.readFieldCharacter(character);
+    }
+  }
+
+  readCharacter(character, nextCharacter) {
+    if (this.quoted) {
+      return this.readQuoted(character, nextCharacter);
+    }
+
+    return this.readUnquoted(character, nextCharacter);
+  }
+
+  finish() {
+    if (this.quoted) {
+      fail("CSV_UNCLOSED_QUOTE");
+    }
+
+    if (!this.isEmptyLine()) {
+      this.endRow();
+    }
+
+    return {
+      records: this.records,
+      blankLines: this.blankLines
+    };
+  }
+
+  read(text) {
+    let index = 0;
+
+    while (index < text.length) {
+      index += this.readCharacter(text[index], text[index + 1]);
+    }
+
+    return this.finish();
+  }
+}
+
+function isUnsupportedHeader(name) {
+  return name.trim() === "" ||
+    name.includes(".") ||
+    name.startsWith("$");
+}
+
+function validateHeaders(headers) {
+  if (headers.length < MIN_COLUMNS) {
+    fail("CSV_SEPARATOR_OR_HEADER_UNEXPECTED");
+  }
+
+  if (headers.some(isUnsupportedHeader)) {
     fail("CSV_UNSUPPORTED_HEADER");
   }
 
-  if (new Set(headers.map(name => name.trim())).size !== headers.length) {
+  const normalisedHeaders = headers.map(name => name.trim());
+
+  if (new Set(normalisedHeaders).size !== headers.length) {
     fail("CSV_DUPLICATE_HEADERS");
   }
+}
 
-  if (records.some(values => values.length !== headers.length)) {
+function createDocument(headers, values) {
+  if (values.length !== headers.length) {
     fail("CSV_ROW_WIDTH_MISMATCH");
   }
 
-  const rows = records.map(values =>
-    Object.fromEntries(headers.map((name, index) => [name, values[index]]))
-  );
+  const entries = headers.map((name, index) => [name, values[index]]);
+  const document = Object.fromEntries(entries);
+  const size = Buffer.byteLength(JSON.stringify(document), "utf8");
 
-  // Conservative record-size guard before any database writes.
-  if (rows.some(value => Buffer.byteLength(JSON.stringify(value)) > 1000000)) {
+  if (size > MAX_RECORD_BYTES) {
     fail("CSV_RECORD_TOO_LARGE");
   }
+
+  return document;
+}
+
+function parseCsv(buffer) {
+  const text = decodeInput(buffer);
+  const reader = new CsvReader();
+  const { records, blankLines } = reader.read(text);
+
+  if (records.length <= HEADER_ROWS) {
+    fail("CSV_HAS_NO_DATA_ROWS");
+  }
+
+  const [headers, ...dataRecords] = records;
+  validateHeaders(headers);
+
+  const rows = dataRecords.map(values => createDocument(headers, values));
 
   return { headers, rows, blankLines };
 }
